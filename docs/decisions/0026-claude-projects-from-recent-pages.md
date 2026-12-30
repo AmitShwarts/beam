@@ -10,11 +10,12 @@ Read that list, following 0014's rules: read only, names only, fail closed, own 
 
 - **Own LevelDB reader** (`LevelDB.swift`, logs and tables, using the existing Snappy decoder) instead of a dependency: Beam only needs to list records, not query or write.
 - **Beam keeps the names** in `~/Library/Application Support/Beam/claude-projects.json`, because Claude's list is short-lived. A name is dropped 90 days after the project was last opened: Beam can't tell a deleted project from a forgotten one, so dead rows must expire.
-- **Own result kind**, ranked just before Claude sessions, with its own switch in Settings.
+- **Own result kind**, by default ranked just before Claude sessions (last, for someone who already reordered kinds, like any new kind: 0016), with its own switch in Settings.
 
 Considered: Claude's API. Rejected as in 0014 (network access and a stored token).
 
 ## Consequences
 - A project never opened in Claude desktop on this Mac isn't found.
 - A deleted project can stay listed for up to 90 days.
-- If Claude renames the storage key, projects just stop updating with no "stopped working" row: a missing list also happens when Claude clears its session storage, so it can't count as broken (0015). A list that is there but unreadable does.
+- Projects from every account and organization used in Claude desktop on this Mac are listed together, as sessions are. After switching, the other one's projects stay until they expire; whether their links open then wasn't checked.
+- If Claude renames the storage key, projects just stop updating with no "stopped working" row: a missing list also happens when Claude clears its session storage, so it can't count as broken (0015). A list that is there but unreadable does, and so does finding no list while some storage file is unreadable.

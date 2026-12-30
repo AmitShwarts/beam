@@ -63,11 +63,17 @@ private func visit(_ id: String, _ title: String, at: Int) -> String {
     "{\"key\":\"epitaxy-project:\(id)\",\"kind\":\"epitaxy-project\",\"href\":\"/epitaxy/project/\(id)\",\"title\":\"\(title)\",\"at\":\(at)}"
 }
 
+private func write(_ files: [String: [UInt8]], to root: URL) throws {
+    for (name, bytes) in files { try Data(bytes).write(to: root.appendingPathComponent(name)) }
+}
+
+private func history(_ entries: String...) -> [UInt8] { utf16("[\(entries.joined(separator: ","))]") }
+
 private func scan(_ files: [String: [UInt8]]) throws -> (projects: [ClaudeProjectProvider.Project], health: ProviderHealth.Observation) {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("beam-projects-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
-    for (name, bytes) in files { try Data(bytes).write(to: root.appendingPathComponent(name)) }
+    try write(files, to: root)
     return ClaudeProjectProvider.scan(root.path)
 }
 
@@ -140,8 +146,57 @@ struct ClaudeProjectTests {
     @Test func changedFormatIsBroken() throws {
         #expect(try scan(["1.ldb": [1, 2, 3]]).health.outcome == .broken(.decodeFailed))
         #expect(try scan(["1.log": log([batch(1, [(historyKey, utf16("{\"v\":2}"))])])]).health.outcome == .broken(.decodeFailed))
+        for unknown in ["[1,2]", "[{\"key\":5}]", "[{\"id\":\"epitaxy-project:chan_1\"}]"] {
+            #expect(try scan(["1.log": log([batch(1, [(historyKey, utf16(unknown))])])]).health.outcome == .broken(.decodeFailed))
+        }
         let nameless = "[{\"key\":\"epitaxy-project:chan_1\",\"label\":\"Renamed field\",\"at\":1}]"
         #expect(try scan(["1.log": log([batch(1, [(historyKey, utf16(nameless))])])]).health.outcome == .broken(.missingField))
+    }
+
+    @Test func unreadableFileWithoutHistoryIsBroken() throws {
+        let readable = log([batch(1, [("map-2-other", [1])])])
+        #expect(try scan(["1.ldb": [1, 2, 3], "2.log": readable]).health == .init(outcome: .broken(.decodeFailed), filesSeen: 2))
+        let damaged = readable + [UInt8](repeating: 0xEE, count: 20)
+        #expect(try scan(["1.log": damaged]).health.outcome == .broken(.decodeFailed))
+        let withHistory = log([batch(1, [(historyKey, history(visit("chan_1", "Found", at: 1)))])])
+        #expect(try scan(["1.ldb": [1, 2, 3], "2.log": withHistory]).health.outcome == .ok)
+    }
+
+    @Test func untitledProjectIsSkippedNotBroken() throws {
+        let (projects, health) = try scan(["1.log": log([batch(1, [(historyKey, history(visit("chan_1", "", at: 1)))])])])
+        #expect(projects.isEmpty)
+        #expect(health.outcome == .ok)
+    }
+
+    @Test(arguments: [#"{"key":"code:1","title":"T","at":"soon"}"#, #"{"key":"code:1","title":{"text":"T"},"at":1}"#, "7",
+                      #"{"key":"chat:1","title":"cut \ud83d","at":1}"#, #"{"key":"chat:1","title":"cut \ude00 \\","at":1}"#])
+    func oneOddPageKeepsTheRest(odd: String) throws {
+        let (projects, health) = try scan(["1.log": log([batch(1, [(historyKey, history(odd, visit("chan_1", #"Party \ud83c\udf89"#, at: 1)))])])])
+        #expect(projects.map(\.title) == ["Party 🎉"])
+        #expect(health.outcome == .ok)
+    }
+
+    @Test func rescanSeesChangedAndDeletedFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("beam-projects-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func titles() -> [String] { ClaudeProjectProvider.scan(root.path).projects.map(\.title) }
+        func log1(_ title: String, _ sequence: UInt64) -> [UInt8] { log([batch(sequence, [(historyKey, history(visit("chan_1", title, at: 1)))])]) }
+
+        try write(["1.log": log1("Before", 1)], to: root)
+        #expect(titles() == ["Before"])
+        try write(["1.log": log1("After", 2)], to: root)
+        try FileManager.default.setAttributes([.modificationDate: Date() + 10], ofItemAtPath: root.appendingPathComponent("1.log").path)
+        #expect(titles() == ["After"])
+        try FileManager.default.removeItem(at: root.appendingPathComponent("1.log"))
+        #expect(titles() == [])
+    }
+
+    @Test func eachWindowsHistoryCountsOnce() throws {
+        let otherWindow = historyKey.replacingOccurrences(of: "map-2", with: "map-7")
+        let (visited, _) = try scan(["1.log": log([batch(1, [(historyKey, history(visit("chan_1", "Old", at: 1000))),
+                                                             (otherWindow, history(visit("chan_1", "New", at: 2000)))])])])
+        #expect(ClaudeProjectProvider.merge(saved: [], visited: visited, now: Date(timeIntervalSince1970: 3)).map(\.title) == ["New"])
     }
 
     @Test func mergeKeepsSavedPrefersLaterNameAndForgetsOld() {

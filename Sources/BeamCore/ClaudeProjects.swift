@@ -66,23 +66,26 @@ enum ClaudeProjectProvider {
         let readable = seen.values.compactMap(\.records)
         guard !seen.isEmpty else { return ([], .init(outcome: .noData)) }
         guard !readable.isEmpty else { return ([], .init(outcome: .broken(.decodeFailed), filesSeen: seen.count)) }
-        return projects(from: readable.flatMap { $0 }, filesSeen: seen.count)
+        return projects(from: readable.flatMap { $0 }, filesSeen: seen.count, isPartial: readable.count < seen.count)
     }
 
     private static func isHistoryKey(_ key: [UInt8]) -> Bool {
         Data(key).range(of: Data(historyKeyMarker)) != nil
     }
 
-    /// No history at all is `noData`: Claude clears it, so it doesn't mean the format changed.
-    static func projects(from records: [LevelDB.Record], filesSeen: Int) -> (projects: [Project], health: ProviderHealth.Observation) {
+    /// No history at all is `noData`: Claude clears it, so it doesn't mean the format changed. Unless
+    /// some file was unreadable (`isPartial`): the history may be in there.
+    private static func projects(from records: [LevelDB.Record], filesSeen: Int, isPartial: Bool) -> (projects: [Project], health: ProviderHealth.Observation) {
         let current = Dictionary(records.map { ($0.key, $0) }, uniquingKeysWith: { $1.sequence > $0.sequence ? $1 : $0 })
         let histories = current.values.compactMap(\.value)
-        guard !histories.isEmpty else { return ([], .init(outcome: .noData)) }
+        guard !histories.isEmpty else {
+            return ([], isPartial ? .init(outcome: .broken(.decodeFailed), filesSeen: filesSeen) : .init(outcome: .noData))
+        }
         let parsed = histories.compactMap(parse)
         guard !parsed.isEmpty else { return ([], .init(outcome: .broken(.decodeFailed), filesSeen: filesSeen)) }
         let visits = parsed.flatMap { $0 }
         let projects = visits.compactMap(\.project)
-        let isMissingFields = projects.isEmpty && !visits.isEmpty
+        let isMissingFields = projects.isEmpty && visits.contains { $0.title == nil || $0.at == nil }
         return (projects, .init(outcome: isMissingFields ? .broken(.missingField) : .ok, filesSeen: filesSeen, parsed: projects.count))
     }
 
@@ -91,6 +94,16 @@ enum ClaudeProjectProvider {
         let title: String?
         /// Milliseconds since 1970.
         let at: Double?
+
+        private enum CodingKeys: CodingKey { case key, title, at }
+
+        /// A field of another type reads as absent, so one odd page can't fail the whole list.
+        init(from decoder: Decoder) throws {
+            let c = try? decoder.container(keyedBy: CodingKeys.self)
+            key = try? c?.decode(String.self, forKey: .key)
+            title = try? c?.decode(String.self, forKey: .title)
+            at = try? c?.decode(Double.self, forKey: .at)
+        }
 
         var projectID: String? {
             guard let key, key.hasPrefix(entryKeyPrefix) else { return nil }
@@ -108,7 +121,8 @@ enum ClaudeProjectProvider {
     private static func parse(_ value: [UInt8]) -> [Visit]? {
         guard let json = String(bytes: value, encoding: .utf16LittleEndian),
               let visits = try? JSONDecoder().decode([Visit].self, from: Data(json.utf8)) else { return nil }
-        return visits.filter { $0.projectID != nil }
+        let isUnknownShape = !visits.isEmpty && visits.allSatisfy { $0.key == nil }
+        return isUnknownShape ? nil : visits.filter { $0.projectID != nil }
     }
 
     // MARK: Opening
